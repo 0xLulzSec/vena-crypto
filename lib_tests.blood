@@ -1,0 +1,16 @@
+namespace vena_crypto
+
+test "encrypt decrypt roundtrip and wrong password rejected" {
+    let salt: Vec<u8> = std.bytes.of_str("0123456789abcdef")
+    let nonce: Vec<u8> = std.bytes.of_str("123456789012")
+    let ciphertext: str = encrypt("correct horse", "hello vena", salt, nonce) ?? ""
+    assert !ciphertext.is_empty()
+    assert (decrypt("correct horse", ciphertext) ?? "") == "hello vena"
+    assert decrypt("wrong password", ciphertext) is .None
+}
+
+test "hash known vectors" {
+    assert hash_sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert hmac_sha256_hex("key", "abc") == "9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab"
+    assert hash_blake3_hex("abc") == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+}

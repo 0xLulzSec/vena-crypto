@@ -1,0 +1,107 @@
+namespace vena_crypto
+
+// Vena Crypto library: password encryption compatible across languages.
+//
+// Construction (cross-language compatible, standard primitives only):
+//   key        = PBKDF2-HMAC-SHA256(password, salt, 600_000, 32 bytes)
+//   ciphertext = AES-256-GCM(key, nonce, plaintext, AAD "vena-tools-v1")
+//   payload    = base64( salt[16] || nonce[12] || ciphertext || tag[16] )
+//
+// AES-GCM comes from the official `crypto` package (pure-Blood
+// `crypto.Unaudited` layer over std.crypto, provided inside the handler
+// because stored Vena handlers cannot carry `needs`). PBKDF2 is built on
+// std.crypto HMAC-SHA256. Blood crypto is pre-alpha and unaudited: these
+// tools are for learning/interop, not production secrets.
+//
+// Entropy: handlers cannot carry the Random service either, so main()
+// draws a 32-byte seed from std.sys.Random at startup and passes it as
+// data through Context's in-memory db slot. Each request inserts a row
+// to get a unique id, then derives salt/nonce/password bytes as
+// BLAKE3(seed || id || purpose || block). Unique per request, secret
+// while the seed is.
+
+pub const AAD: str = "vena-tools-v1"
+pub const PBKDF2_ITERATIONS: u64 = 600000
+
+pub fn hmac_sha256(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    let mac = std.crypto.HmacSha256.new(key)
+    mac.update(data)
+    let out: Vec<u8> = []
+    for b in mac.finish() { out.push(b) }
+    out
+}
+
+pub fn pbkdf2_sha256(password: Vec<u8>, salt: Vec<u8>, iterations: u64, out_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let block_index: u64 = 1
+    while out.len() < out_len {
+        let first: Vec<u8> = salt.clone()
+        first.push(((block_index >> 24) & 255).to_u8())
+        first.push(((block_index >> 16) & 255).to_u8())
+        first.push(((block_index >> 8) & 255).to_u8())
+        first.push((block_index & 255).to_u8())
+        let u: Vec<u8> = hmac_sha256(password, first)
+        let t: Vec<u8> = u.clone()
+        let i: u64 = 1
+        while i < iterations {
+            u = hmac_sha256(password, u)
+            let j: u64 = 0
+            while j < 32 {
+                t[j] = t[j] ^ u[j]
+                j += 1
+            }
+            i += 1
+        }
+        for b in t { out.push(b) }
+        block_index += 1
+    }
+    out.slice(0, out_len)
+}
+
+
+
+pub fn encrypt(password: str, plaintext: str, salt: Vec<u8>, nonce: Vec<u8>) -> Option<str> {
+    provide { crypto.Unaudited } {
+        let key_bytes: Vec<u8> = pbkdf2_sha256(std.bytes.of_str(password), salt, PBKDF2_ITERATIONS, 32)
+        let k = try { crypto.aes_gcm.Key.from_bytes(key_bytes)? } catch { _ => return .None }
+        let n = try { crypto.aes_gcm.Nonce.from_bytes(nonce)? } catch { _ => { k.wipe(); return .None } }
+        let sealed = try { k.seal(n, std.bytes.of_str(AAD), std.bytes.of_str(plaintext))? } catch { _ => { k.wipe(); return .None } }
+        k.wipe()
+        let payload: Vec<u8> = []
+        for b in salt { payload.push(b) }
+        for b in nonce { payload.push(b) }
+        for b in sealed { payload.push(b) }
+        .Some(std.enc.base64_str(payload, .Standard))
+    }
+}
+
+pub fn decrypt(password: str, payload_b64: str) -> Option<str> {
+    let payload: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(payload_b64.trim()), .Standard)? } catch { _ => return .None }
+    if payload.len() < 16 + 12 + 16 { return .None }
+    let salt: Vec<u8> = payload.slice(0, 16)
+    let nonce: Vec<u8> = payload.slice(16, 28)
+    let sealed: Vec<u8> = payload.slice(28, payload.len())
+    provide { crypto.Unaudited } {
+        let key_bytes: Vec<u8> = pbkdf2_sha256(std.bytes.of_str(password), salt, PBKDF2_ITERATIONS, 32)
+        let k = try { crypto.aes_gcm.Key.from_bytes(key_bytes)? } catch { _ => return .None }
+        let n = try { crypto.aes_gcm.Nonce.from_bytes(nonce)? } catch { _ => { k.wipe(); return .None } }
+        let plain = try { k.open(n, std.bytes.of_str(AAD), sealed)? } catch { _ => { k.wipe(); return .None } }
+        k.wipe()
+        try { .Some(std.bytes.to_str(plain)?) } catch { _ => .None }
+    }
+}
+
+
+pub fn hash_blake3_hex(text: str) -> str {
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(text)))
+}
+
+pub fn hash_sha256_hex(text: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.crypto.sha256(std.bytes.of_str(text)) { out.push(b) }
+    std.enc.hex_str(out)
+}
+
+pub fn hmac_sha256_hex(key: str, text: str) -> str {
+    std.enc.hex_str(hmac_sha256(std.bytes.of_str(key), std.bytes.of_str(text)))
+}
