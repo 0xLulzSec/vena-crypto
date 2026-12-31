@@ -36,6 +36,7 @@ public class VenaCrypto {
 
     public static String decrypt(String password, String payloadB64) throws Exception {
         byte[] payload = Base64.getDecoder().decode(payloadB64);
+        if (payload.length < 16 + 12 + 16) throw new IllegalArgumentException("payload too short");
         byte[] salt = java.util.Arrays.copyOfRange(payload, 0, 16);
         byte[] nonce = java.util.Arrays.copyOfRange(payload, 16, 28);
         byte[] sealed = java.util.Arrays.copyOfRange(payload, 28, payload.length);

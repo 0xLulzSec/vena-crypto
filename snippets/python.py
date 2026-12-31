@@ -13,6 +13,8 @@ def encrypt(password: str, plaintext: str) -> str:
     return base64.b64encode(salt + nonce + sealed).decode()
 
 def decrypt(password: str, payload_b64: str) -> str:
-    payload = base64.b64decode(payload_b64)
+    payload = base64.b64decode(payload_b64, validate=True)
+    if len(payload) < 16 + 12 + 16:
+        raise ValueError("payload too short")
     salt, nonce, sealed = payload[:16], payload[16:28], payload[28:]
     return AESGCM(_key(password, salt)).decrypt(nonce, sealed, AAD).decode()

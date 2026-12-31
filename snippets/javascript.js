@@ -14,6 +14,7 @@ function encrypt(password, plaintext) {
 
 function decrypt(password, payloadB64) {
   const payload = Buffer.from(payloadB64, 'base64');
+  if (payload.length < 16 + 12 + 16) throw new Error('payload too short');
   const salt = payload.subarray(0, 16), nonce = payload.subarray(16, 28);
   const sealed = payload.subarray(28);
   const decipher = crypto.createDecipheriv('aes-256-gcm', key(password, salt), nonce);

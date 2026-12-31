@@ -1,6 +1,8 @@
 // Blood 0.0.28 + official crypto package (dep "crypto", source .Blood).
-// This is the exact construction the tools on this page run.
+// Salt must be exactly 16 bytes and nonce exactly 12 bytes, drawn from
+// a CSPRNG; any other length returns .None before key derivation.
 pub fn encrypt(password: str, plaintext: str, salt: Vec<u8>, nonce: Vec<u8>) -> Option<str> {
+    if salt.len() != 16 || nonce.len() != 12 { return .None }
     provide { crypto.Unaudited } {
         let key_bytes: Vec<u8> = pbkdf2_sha256(
             std.bytes.of_str(password), salt, 600000, 32)
@@ -21,6 +23,6 @@ pub fn encrypt(password: str, plaintext: str, salt: Vec<u8>, nonce: Vec<u8>) -> 
     }
 }
 // pbkdf2_sha256: HMAC-SHA256 loop over std.crypto.HmacSha256
-// (full source: docs/tools.blood in github.com/0xLulzSec/vena).
+// (full source: lib.blood in this repository).
 // Decrypt mirrors this with k.open(...) after slicing
 // salt = payload[0..16], nonce = payload[16..28], sealed = payload[28..].

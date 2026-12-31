@@ -9,10 +9,16 @@ function vena_encrypt(string $password, string $plaintext): string {
     $tag = '';
     $body = openssl_encrypt($plaintext, 'aes-256-gcm', vena_key($password, $salt),
         OPENSSL_RAW_DATA, $nonce, $tag, 'vena-tools-v1', 16);
+    if ($body === false || strlen($tag) !== 16) {
+        throw new RuntimeException('encryption failed');
+    }
     return base64_encode($salt . $nonce . $body . $tag);
 }
 function vena_decrypt(string $password, string $payloadB64): string|false {
     $payload = base64_decode($payloadB64, true);
+    if ($payload === false || strlen($payload) < 16 + 12 + 16) {
+        return false;
+    }
     $salt = substr($payload, 0, 16);
     $nonce = substr($payload, 16, 12);
     $tag = substr($payload, -16);

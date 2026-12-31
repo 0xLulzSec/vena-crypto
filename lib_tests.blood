@@ -14,3 +14,96 @@ test "hash known vectors" {
     assert hmac_sha256_hex("key", "abc") == "9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab"
     assert hash_blake3_hex("abc") == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
 }
+
+test "salt and nonce lengths are validated" {
+    let salt: Vec<u8> = std.bytes.of_str("0123456789abcdef")
+    let nonce: Vec<u8> = std.bytes.of_str("123456789012")
+    assert is_valid_salt(salt)
+    assert is_valid_nonce(nonce)
+    assert !is_valid_salt([])
+    assert !is_valid_salt(std.bytes.of_str("0123456789abcde"))
+    assert !is_valid_salt(std.bytes.of_str("0123456789abcdefg"))
+    assert !is_valid_nonce([])
+    assert !is_valid_nonce(std.bytes.of_str("12345678901"))
+    assert !is_valid_nonce(std.bytes.of_str("1234567890123"))
+    assert is_valid_vena1_nonce(std.bytes.of_str("1234567890123456"))
+    assert !is_valid_vena1_nonce(nonce)
+    assert encrypt("pw", "hello", [], nonce) is .None
+    assert encrypt("pw", "hello", std.bytes.of_str("short"), nonce) is .None
+    assert encrypt("pw", "hello", std.bytes.of_str("0123456789abcdefg"), nonce) is .None
+    assert encrypt("pw", "hello", salt, []) is .None
+    assert encrypt("pw", "hello", salt, std.bytes.of_str("short")) is .None
+    assert encrypt("pw", "hello", salt, std.bytes.of_str("1234567890123")) is .None
+}
+
+test "seed hex validation fails closed" {
+    assert is_valid_seed_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert is_valid_seed_hex("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF")
+    assert !is_valid_seed_hex("")
+    assert !is_valid_seed_hex("vena-crypto-unseeded")
+    assert !is_valid_seed_hex("0123456789abcdef")
+    assert !is_valid_seed_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde")
+    assert !is_valid_seed_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0")
+    assert !is_valid_seed_hex("gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg")
+}
+
+test "truncated payload rejected" {
+    assert decrypt("pw", "") is .None
+    assert decrypt("pw", "aGVsbG8=") is .None
+}
+
+test "pbkdf2 rejects zero iterations and zero output length" {
+    assert pbkdf2_sha256(std.bytes.of_str("pw"), std.bytes.of_str("salt"), 0, 32).len() == 0
+    assert pbkdf2_sha256(std.bytes.of_str("pw"), std.bytes.of_str("salt"), 1, 0).len() == 0
+    assert pbkdf2_sha256(std.bytes.of_str("pw"), std.bytes.of_str("salt"), 1, 32).len() == 32
+}
+
+test "decrypt rejects truncated payloads" {
+    assert decrypt("pw", "") is .None
+    assert decrypt("pw", "aGVsbG8=") is .None
+    assert decrypt_vena1("pw", "aGVsbG8=") is .None
+    assert decrypt_vena1("pw", "vena1.aGVsbG8=") is .None
+}
+
+// Fixed vena1. vector: password "correct horse", plaintext
+// "hello vena1", salt "0123456789abcdef", nonce "1234567890123456".
+// Each test below runs one 600,000-iteration derivation so it stays
+// inside the default per-test timeout; the vector pins the format
+// byte-for-byte against silent construction drift.
+test "vena1 encrypt matches known vector" {
+    let salt: Vec<u8> = std.bytes.of_str("0123456789abcdef")
+    let nonce: Vec<u8> = std.bytes.of_str("1234567890123456")
+    let ciphertext: str = encrypt_vena1("correct horse", "hello vena1", salt, nonce) ?? ""
+    assert ciphertext == "vena1.MDEyMzQ1Njc4OWFiY2RlZjEyMzQ1Njc4OTAxMjM0NTZDBofk1WwihQZjlWX4bwBvuGXog53YFDMWJK1oBi+TgSCkTd3jEj6kzHsm"
+}
+
+test "vena1 known vector decrypts" {
+    let ciphertext: str = "vena1.MDEyMzQ1Njc4OWFiY2RlZjEyMzQ1Njc4OTAxMjM0NTZDBofk1WwihQZjlWX4bwBvuGXog53YFDMWJK1oBi+TgSCkTd3jEj6kzHsm"
+    assert (decrypt_vena1("correct horse", ciphertext) ?? "") == "hello vena1"
+}
+
+test "vena1 wrong password rejected" {
+    let ciphertext: str = "vena1.MDEyMzQ1Njc4OWFiY2RlZjEyMzQ1Njc4OTAxMjM0NTZDBofk1WwihQZjlWX4bwBvuGXog53YFDMWJK1oBi+TgSCkTd3jEj6kzHsm"
+    assert decrypt_vena1("wrong password", ciphertext) is .None
+}
+
+test "vena1 forged tag rejected" {
+    let zeros: Vec<u8> = []
+    let i: u64 = 0
+    while i < 64 { zeros.push(0); i += 1 }
+    let forged: str = "vena1.${std.enc.base64_str(zeros, .Standard)}"
+    assert decrypt_vena1("correct horse", forged) is .None
+}
+
+test "vena1 salt and nonce length validation" {
+    let salt: Vec<u8> = std.bytes.of_str("0123456789abcdef")
+    let nonce: Vec<u8> = std.bytes.of_str("1234567890123456")
+    assert encrypt_vena1("pw", "hello", std.bytes.of_str("short"), nonce) is .None
+    assert encrypt_vena1("pw", "hello", std.bytes.of_str("0123456789abcdefg"), nonce) is .None
+    // A 12-byte nonce is right for the standard format, wrong here.
+    assert encrypt_vena1("pw", "hello", salt, std.bytes.of_str("123456789012")) is .None
+    assert encrypt_vena1("pw", "hello", [], []) is .None
+    // The standard decrypt does not open vena1. payloads.
+    assert decrypt("correct horse", "vena1.MDEyMzQ1Njc4OWFiY2RlZjEyMzQ1Njc4OTAxMjM0NTZDBofk1WwihQZjlWX4bwBvuGXog53YFDMWJK1oBi+TgSCkTd3jEj6kzHsm") is .None
+}
+

@@ -26,6 +26,9 @@ pub fn encrypt(password: &str, plaintext: &str) -> String {
 
 pub fn decrypt(password: &str, payload_b64: &str) -> Result<String, Box<dyn std::error::Error>> {
     let payload = STANDARD.decode(payload_b64)?;
+    if payload.len() < 16 + 12 + 16 {
+        return Err("payload too short".into());
+    }
     let (salt, rest) = payload.split_at(16);
     let (nonce, sealed) = rest.split_at(12);
     let cipher = Aes256Gcm::new(&key(password, salt).into());

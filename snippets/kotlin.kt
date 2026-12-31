@@ -30,6 +30,7 @@ object VenaCrypto {
 
     fun decrypt(password: String, payloadB64: String): String {
         val payload = Base64.decode(payloadB64, Base64.NO_WRAP)
+        require(payload.size >= 16 + 12 + 16) { "payload too short" }
         val salt = payload.copyOfRange(0, 16)
         val nonce = payload.copyOfRange(16, 28)
         val sealed = payload.copyOfRange(28, payload.size)

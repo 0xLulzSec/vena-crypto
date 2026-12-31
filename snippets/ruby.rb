@@ -22,6 +22,7 @@ end
 
 def vena_decrypt(password, payload_b64)
   payload = Base64.strict_decode64(payload_b64)
+  raise ArgumentError, "payload too short" if payload.bytesize < 16 + 12 + 16
   salt, nonce = payload[0, 16], payload[16, 12]
   tag, body = payload[-16, 16], payload[28...-16]
   cipher = OpenSSL::Cipher.new("aes-256-gcm").decrypt

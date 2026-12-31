@@ -1,19 +1,15 @@
 # Vena Crypto
 
-Password-based text encryption in pure [Blood](https://blood-lang.org),
-built on the [Vena](https://github.com/0xLulzSec/vena) framework — with
-compatible snippets for every popular language, so ciphertext produced
-here decrypts anywhere (and vice versa).
+Password-based text encryption with a shared wire format and
+copy-paste snippets, so ciphertext produced by one snippet decrypts
+with the others.
 
-Live version: <https://vena.rebirth666.com/tools>
-
-> **Status:** Blood and its cryptography are pre-alpha and unaudited.
-> This project is for learning and interoperability. Do not protect
-> production secrets with it yet.
+> **Status:** pre-alpha and unaudited. This project is for learning
+> and interoperability. Do not protect production secrets with it yet.
 
 ## Format
 
-Standard primitives only, identical in every language:
+Standard primitives only, identical in every snippet:
 
 ```
 key        = PBKDF2-HMAC-SHA256(password, salt, 600_000 iterations, 32 bytes)
@@ -21,11 +17,53 @@ ciphertext = AES-256-GCM(key, nonce, plaintext, AAD = "vena-tools-v1")
 payload    = base64( salt[16] || nonce[12] || ciphertext || tag[16] )
 ```
 
-- Salt and nonce are random per message; the GCM tag authenticates
-  everything, so a wrong password or a flipped bit fails decryption.
-- 600,000 PBKDF2 iterations follows current OWASP guidance for
-  PBKDF2-HMAC-SHA256. PBKDF2 was chosen over Argon2 because it is in
-  the standard library of every language below.
+- Salt is exactly 16 bytes and nonce is exactly 12 bytes, drawn fresh
+  from a CSPRNG for every message.
+- The GCM tag authenticates everything, so a wrong password or a
+  flipped bit fails decryption.
+- PBKDF2-HMAC-SHA256 at 600,000 iterations is available in the
+  standard library of every language below.
+
+### The `vena1.` format
+
+The library also carries a second, custom format. It is unaudited,
+it is not cross-language compatible, and the standard format above is
+the one to choose for anything another program must open. Its full
+source is `encrypt_vena1` / `decrypt_vena1` in `lib.blood`:
+
+```
+keys       = PBKDF2-HMAC-SHA256(password, salt, 600_000 iterations, 64 bytes)
+             enc_key = keys[0..32], mac_key = keys[32..64]
+keystream  = BLAKE3(enc_key || nonce || counter_u64_be || "vena1-stream")
+ciphertext = plaintext XOR keystream
+tag        = HMAC-SHA256(mac_key, "vena1" || salt || nonce || ciphertext)
+payload    = "vena1." + base64( salt[16] || nonce[16] || ciphertext || tag[32] )
+```
+
+Encrypt-then-MAC: the tag is verified in constant time before any
+decryption, and a wrong password or forged tag returns `.None`.
+Salt must be exactly 16 bytes and nonce exactly 16 bytes here.
+
+## Entropy: fail closed
+
+Encryption never falls back to predictable salt or nonce bytes.
+
+- The web app draws a 32-byte seed from the operating system CSPRNG
+  at startup. If that draw fails, startup aborts; no empty, fixed, or
+  placeholder seed is substituted.
+- A stored seed is accepted only as exactly 64 hex characters
+  (32 bytes). An absent or malformed seed makes the encrypt endpoint
+  return HTTP 500 instead of deriving salt/nonce bytes.
+- `encrypt` rejects any salt that is not 16 bytes and any nonce that
+  is not 12 bytes, before key derivation; `encrypt_vena1` likewise
+  requires a 16-byte salt and a 16-byte nonce.
+- Per-request salt/nonce bytes are derived from the startup seed and
+  a unique request counter, not drawn fresh from the operating
+  system for each request. Uniqueness rests on that counter; the
+  library functions take salt and nonce from the caller, who is
+  responsible for drawing them fresh and random per message.
+- Snippets check their CSPRNG and cipher calls and stop on error
+  rather than encrypting with zero-filled buffers.
 
 ## Snippets
 
@@ -43,15 +81,14 @@ Copy-paste encrypt/decrypt for each language in [`snippets/`](snippets/):
 | Ruby | `snippets/ruby.rb` | none |
 | Swift | `snippets/swift.swift` | CryptoKit + CommonCrypto |
 | Kotlin | `snippets/kotlin.kt` | `javax.crypto` |
-| Blood / Vena | `snippets/blood.md` | official `crypto` package |
+| Blood | `snippets/blood.md` | official `crypto` package |
 
-Verified by execution: the Python and Node snippets round-trip and
-decrypt each other's ciphertext, and both decrypt ciphertext produced
-by the Vena tools API (and Vena decrypts Python's). The other snippets
-use each platform's standard AES-GCM/PBKDF2 APIs with the same format
-but were not executed in this environment.
+The Python and Node snippets were executed here: they round-trip
+and decrypt each other's ciphertext. The other snippets use each
+platform's standard AES-GCM/PBKDF2 APIs with the same format and
+were not executed in this environment.
 
-## Blood library
+## Library
 
 ```blood
 namespace app
@@ -59,51 +96,53 @@ namespace app
 pub fn demo() -> Option<str> {
     let salt: Vec<u8> = std.bytes.of_str("0123456789abcdef") // use random salt
     let nonce: Vec<u8> = std.bytes.of_str("123456789012")    // use random nonce
-    let ciphertext: str = vena_crypto.encrypt("password", "hello vena", salt, nonce) ?? return .None
-    vena_crypto.decrypt("password", ciphertext) // .Some("hello vena")
+    let ciphertext: str = vena_crypto.encrypt("password", "hello", salt, nonce) ?? return .None
+    vena_crypto.decrypt("password", ciphertext) // .Some("hello")
 }
 ```
 
 API (`lib.blood`, namespace `vena_crypto`):
 
-- `encrypt(password, plaintext, salt, nonce) -> Option<str>`
+- `encrypt(password, plaintext, salt, nonce) -> Option<str>` —
+  `.None` unless salt is 16 bytes and nonce is 12 bytes
 - `decrypt(password, payload_b64) -> Option<str>` — `.None` on wrong
   password or corrupted ciphertext
+- `encrypt_vena1(password, plaintext, salt, nonce) -> Option<str>` and
+  `decrypt_vena1(password, payload) -> Option<str>` — the custom
+  `vena1.` format above
+- `is_valid_salt(salt)`, `is_valid_nonce(nonce)`,
+  `is_valid_vena1_nonce(nonce)`, `is_valid_seed_hex(seed)` —
+  length/format checks used above
 - `pbkdf2_sha256(password, salt, iterations, out_len) -> Vec<u8>`
 - `hmac_sha256(key, data) -> Vec<u8>`
 - `hash_blake3_hex(text)`, `hash_sha256_hex(text)`,
   `hmac_sha256_hex(key, text)`
-- Constants: `AAD`, `PBKDF2_ITERATIONS`
+- Constants: `AAD`, `PBKDF2_ITERATIONS`, `SALT_BYTES`, `NONCE_BYTES`,
+  `VENA1_NONCE_BYTES`, `SEED_BYTES`
 
-AES-256-GCM comes from Blood's official `crypto` package (pure-Blood
-`crypto.Unaudited` layer over `std.crypto`, provided inside the
-function because stored Vena handlers cannot carry services). PBKDF2 is
-built on `std.crypto` HMAC-SHA256.
+AES-256-GCM comes from the official `crypto` package (its
+`crypto.Unaudited` layer over `std.crypto`). PBKDF2 is built on
+`std.crypto` HMAC-SHA256.
 
 ## Web app
 
-`main.blood` is a standalone Vena app (encrypt/decrypt UI + JSON API),
-fetching `vena`/`vena_http` from GitHub:
+`main.blood` is a standalone web app with an encrypt/decrypt UI and
+JSON API:
 
 ```sh
 blood pkg lock
 blood build vena_crypto.main -o vena-crypto
 PORT=3000 ./vena-crypto
 # POST /api/encrypt {"text":"hello","password":"pw"}
-# POST /api/decrypt {"ciphertext":"...","password":"pw"}
+# POST /api/encrypt {"text":"hello","password":"pw","mode":"vena1"}
+# POST /api/decrypt {"ciphertext":"...","password":"pw"}  (vena1. auto-detected)
 ```
 
-Known packaging issue: at the pinned Vena revision, `vena_http`'s
-manifest does not declare the `.Scheduler` capability its `serve`
-needs, so an external fetch build is refused by the compiler's
-capability check. The library and tests build today; the web binary
-builds once that one-line manifest fix lands in Vena (the same tools
-run live inside the docs site meanwhile).
-
-Entropy note: stored Vena handlers cannot carry the Random service, so
-`main` draws a 32-byte seed from `std.sys.Random` at startup and passes
-it as data through `Context`; each request derives salt/nonce as
-BLAKE3(seed || unique request id || purpose).
+Each request derives its salt and nonce from the startup seed plus a
+unique request id. See "Entropy: fail closed" above for what happens
+when that seed cannot be drawn or validated. Computation is
+server-side: text and passwords are sent to this server, so do not
+paste real secrets into it.
 
 ## Tests
 
@@ -111,11 +150,12 @@ BLAKE3(seed || unique request id || purpose).
 blood test .
 ```
 
-Round-trip encrypt/decrypt, wrong-password rejection, and known hash
-vectors (SHA-256, HMAC-SHA256, BLAKE3 of `"abc"`).
+Round-trip encrypt/decrypt, wrong-password rejection, salt/nonce
+length validation, seed-format validation, truncated-payload
+rejection, a fixed `vena1.` known-answer vector (encrypt and
+decrypt), and known hash vectors (SHA-256, HMAC-SHA256, and BLAKE3
+of `"abc"`).
 
 ## License
 
-MIT. Vena Crypto is an independent open-source project, not affiliated
-with or endorsed by Anomaly. Built with Blood, a programming language
-by Anomaly.
+MIT.

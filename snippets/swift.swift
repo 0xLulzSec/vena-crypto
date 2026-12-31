@@ -7,10 +7,11 @@ let aad = Data("vena-tools-v1".utf8)
 
 func venaKey(password: String, salt: Data) -> SymmetricKey {
     var derived = [UInt8](repeating: 0, count: 32)
-    _ = CCKeyDerivationPBKDF(
+    let status = CCKeyDerivationPBKDF(
         CCPBKDFAlgorithm(kCCPBKDF2), password, password.utf8.count,
         [UInt8](salt), salt.count, CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
         600_000, &derived, derived.count)
+    precondition(status == kCCSuccess, "key derivation failed")
     return SymmetricKey(data: derived)
 }
 
@@ -25,7 +26,11 @@ func venaEncrypt(password: String, plaintext: String) throws -> String {
 }
 
 func venaDecrypt(password: String, payloadB64: String) throws -> String {
-    let payload = Data(base64Encoded: payloadB64)!
+    guard let payload = Data(base64Encoded: payloadB64),
+          payload.count >= 16 + 12 + 16 else {
+        throw NSError(domain: "VenaCrypto", code: 1,
+                      userInfo: [NSLocalizedDescriptionKey: "payload too short"])
+    }
     let salt = payload[0..<16]
     let box = try AES.GCM.SealedBox(
         nonce: AES.GCM.Nonce(data: payload[16..<28]),

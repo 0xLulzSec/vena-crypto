@@ -1,20 +1,24 @@
 namespace vena_crypto
 
-// Standalone web app: the same tools as vena.rebirth666.com/tools,
-// served by Vena fetched from its git tag. Entropy seed is drawn from
-// std.sys.Random in main and passed as data through Context's db slot
-// (stored handlers cannot carry services).
+// Standalone web app. The entropy seed is drawn from std.sys.Random
+// in main and passed as data through Context's db slot (stored
+// handlers cannot carry services). Entropy fails closed: there is no
+// fallback seed, and an absent or malformed seed yields .None here
+// and an HTTP 500 from the encrypt endpoint, never predictable
+// salt/nonce bytes.
 
-priv fn seed_of(ctx: vena.Context) -> str {
-    match ctx.db_find("tools_seed", 1) {
+priv fn seed_of(ctx: vena.Context) -> Option<str> {
+    let seed: str = match ctx.db_find("tools_seed", 1) {
         .Some(row) => row.text("seed"),
-        .None => "vena-crypto-unseeded",
+        .None => "",
     }
+    if is_valid_seed_hex(seed) { .Some(seed) } else { .None }
 }
 
-priv fn random_bytes(ctx: vena.Context, purpose: str, count: u64) -> Vec<u8> {
+priv fn random_bytes(ctx: vena.Context, purpose: str, count: u64) -> Option<Vec<u8>> {
+    if count == 0 || count > 64 { return .None }
+    let seed: str = seed_of(ctx) ?? return .None
     let id: i64 = ctx.db_insert("tools_entropy", [("purpose", .Text(purpose.clone()))])
-    let seed: str = seed_of(ctx)
     let out: Vec<u8> = []
     let block: u64 = 0
     while out.len() < count {
@@ -22,11 +26,11 @@ priv fn random_bytes(ctx: vena.Context, purpose: str, count: u64) -> Vec<u8> {
         for b in std.hash.blake3(std.bytes.of_str(material)) { out.push(b) }
         block += 1
     }
-    out.slice(0, count)
+    .Some(out.slice(0, count))
 }
 
 @derive(std.Json)
-priv struct EncryptInput { text: str = "", password: str = "" }
+priv struct EncryptInput { text: str = "", password: str = "", mode: str = "standard" }
 
 @derive(std.Json)
 priv struct DecryptInput { ciphertext: str = "", password: str = "" }
@@ -42,7 +46,11 @@ priv fn home(ctx: vena.Context) -> str {
 <p>Password encryption in pure Blood: PBKDF2-HMAC-SHA256 (600,000 iterations)
 → AES-256-GCM, payload <code>base64(salt[16] || nonce[12] || ciphertext || tag[16])</code>.
 Compatible snippets for every language live in <code>snippets/</code>.
-Blood crypto is pre-alpha and unaudited — not for production secrets.</p>
+Blood crypto is pre-alpha and unaudited — not for production secrets.
+Text and passwords are sent to this server to compute; do not paste
+real secrets. The <code>vena1.</code> format accepted by the API
+(<code>mode: "vena1"</code>) is a custom, unaudited construction whose
+source is in <code>lib.blood</code>; it only opens with this codebase.</p>
 <label>Text<textarea id="text" rows="4"></textarea></label>
 <label>Password<input id="password" type="password"></label>
 <button id="enc" type="button">Encrypt</button>
@@ -72,9 +80,19 @@ $('dec').onclick = async () => {
 priv fn encrypt_api(ctx: vena.Context) -> vena.Response {
     let input = try { ctx.body_json<EncryptInput>()? } catch { _ => EncryptInput {} }
     if input.password.is_empty() { return vena.Response.error(422, "password is required") }
-    let salt: Vec<u8> = random_bytes(ctx, "salt", 16)
-    let nonce: Vec<u8> = random_bytes(ctx, "nonce", 12)
-    match encrypt(input.password, input.text, salt, nonce) {
+    let vena1_mode: bool = input.mode == "blood" || input.mode == "vena1"
+    if !vena1_mode && input.mode != "standard" && !input.mode.is_empty() {
+        return vena.Response.error(422, "mode must be standard or vena1")
+    }
+    let salt: Vec<u8> = random_bytes(ctx, "salt", SALT_BYTES) ?? return vena.Response.error(500, "entropy unavailable: refusing to encrypt")
+    let nonce_len: u64 = if vena1_mode { VENA1_NONCE_BYTES } else { NONCE_BYTES }
+    let nonce: Vec<u8> = random_bytes(ctx, "nonce", nonce_len) ?? return vena.Response.error(500, "entropy unavailable: refusing to encrypt")
+    let result: Option<str> = if vena1_mode {
+        encrypt_vena1(input.password, input.text, salt, nonce)
+    } else {
+        encrypt(input.password, input.text, salt, nonce)
+    }
+    match result {
         .Some(ciphertext) => vena.Response.raw_json(200, "{\"ciphertext\":${std.json.encode<str>(ciphertext)}}"),
         .None => vena.Response.error(500, "encryption failed"),
     }
@@ -83,7 +101,12 @@ priv fn encrypt_api(ctx: vena.Context) -> vena.Response {
 priv fn decrypt_api(ctx: vena.Context) -> vena.Response {
     let input = try { ctx.body_json<DecryptInput>()? } catch { _ => DecryptInput {} }
     if input.password.is_empty() { return vena.Response.error(422, "password is required") }
-    match decrypt(input.password, input.ciphertext) {
+    let result: Option<str> = if input.ciphertext.trim().starts_with("vena1.") {
+        decrypt_vena1(input.password, input.ciphertext)
+    } else {
+        decrypt(input.password, input.ciphertext)
+    }
+    match result {
         .Some(text) => vena.Response.raw_json(200, "{\"text\":${std.json.encode<str>(text)}}"),
         .None => vena.Response.error(400, "decryption failed: wrong password or corrupted ciphertext"),
     }
@@ -93,7 +116,9 @@ pub fn build_app(seed_hex: str) -> vena.App {
     let app = vena.App.new()
     app.after(vena.security_headers)
     let db = vena.db_open()
-    let _seed_id: i64 = vena.db_insert(db, "tools_seed", [("seed", .Text(seed_hex.clone()))])
+    if is_valid_seed_hex(seed_hex) {
+        let _seed_id: i64 = vena.db_insert(db, "tools_seed", [("seed", .Text(seed_hex.clone()))])
+    }
     app.with_db(move db)
     app.page("/", home)
     app.post("/api/encrypt", encrypt_api)
@@ -109,17 +134,22 @@ pub layer CryptoApp(move seed_hex: str): vena.AppFactory {
 
 pub fn main() fails { std.sys.IoError, std.os.Errno } {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        let seed_bytes: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => [] }
-        let seed_hex: str = std.enc.hex_str(seed_bytes)
-        provide { CryptoApp(move seed_hex) } {
-            let port_text: str = std.sys.Env.var("PORT") ?? "3000"
-            let port: u16 = (std.num.parse_u64(port_text) ?? 3000).to_u16()
-            vena_http.serve(vena_http.ServeConfig {
-                port,
-                workers: 8,
-                static_dir: "public",
-                static_prefix: "/public/",
-            })?
+        // Fail closed: an OS entropy error propagates and aborts
+        // startup. Never substitute an empty or fixed seed.
+        let seed_bytes: Vec<u8> = std.sys.Random.bytes(SEED_BYTES)?
+        assert seed_bytes.len() == SEED_BYTES
+        if seed_bytes.len() == SEED_BYTES {
+            let seed_hex: str = std.enc.hex_str(seed_bytes)
+            provide { CryptoApp(move seed_hex) } {
+                let port_text: str = std.sys.Env.var("PORT") ?? "3000"
+                let port: u16 = (std.num.parse_u64(port_text) ?? 3000).to_u16()
+                vena_http.serve(vena_http.ServeConfig {
+                    port,
+                    workers: 8,
+                    static_dir: "public",
+                    static_prefix: "/public/",
+                })?
+            }
         }
     }
 }

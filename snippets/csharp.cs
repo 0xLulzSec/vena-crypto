@@ -24,6 +24,7 @@ public static class VenaCrypto
     public static string Decrypt(string password, string payloadB64)
     {
         byte[] payload = Convert.FromBase64String(payloadB64);
+        if (payload.Length < 16 + 12 + 16) throw new ArgumentException("payload too short");
         byte[] salt = payload[..16], nonce = payload[16..28];
         byte[] body = payload[28..^16], tag = payload[^16..];
         byte[] plain = new byte[body.Length];
