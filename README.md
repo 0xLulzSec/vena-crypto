@@ -83,8 +83,9 @@ Copy-paste encrypt/decrypt for each language in [`snippets/`](snippets/):
 | Kotlin | `snippets/kotlin.kt` | `javax.crypto` |
 | Blood | `snippets/blood.md` | official `crypto` package |
 
-The Python and Node snippets were executed here: they round-trip
-and decrypt each other's ciphertext. The other snippets use each
+The Python, Node, and PHP snippets were executed here: Python and
+Node round-trip and decrypt each other's ciphertext, and PHP
+round-trips. The other snippets use each
 platform's standard AES-GCM/PBKDF2 APIs with the same format and
 were not executed in this environment.
 
@@ -137,6 +138,12 @@ PORT=3000 ./vena-crypto
 # POST /api/encrypt {"text":"hello","password":"pw","mode":"vena1"}
 # POST /api/decrypt {"ciphertext":"...","password":"pw"}  (vena1. auto-detected)
 ```
+
+At the pinned dependency revision in `package.blood`, the web
+binary build is refused by the compiler's capability check on the
+HTTP dependency's manifest; the library and its tests build and
+pass today. The commands above are the intended build once that
+manifest grants the scheduler capability the server needs.
 
 Each request derives its salt and nonce from the startup seed plus a
 unique request id. See "Entropy: fail closed" above for what happens
