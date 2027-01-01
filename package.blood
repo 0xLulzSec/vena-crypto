@@ -1,6 +1,6 @@
 Package {
     name: "vena_crypto"
-    version: "0.2.0"
+    version: "0.3.1"
     entry: "vena_crypto.main"
     ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]

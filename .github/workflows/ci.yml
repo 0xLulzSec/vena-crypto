@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.29
+        env:
+          BLOOD_VERSION: 0.0.29
+          BLOOD_SHA256: 9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083
+        run: |
+          set -euo pipefail
+          asset="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$asset" \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/$asset"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/$asset" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood-${BLOOD_VERSION}"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/blood-${BLOOD_VERSION}"
+          echo "$RUNNER_TEMP/blood-${BLOOD_VERSION}" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version
+        run: blood --version
+
+      - name: Test
+        run: blood test . --timeout 300

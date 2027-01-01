@@ -13,23 +13,26 @@ namespace vena_crypto
 // std.crypto HMAC-SHA256. Blood crypto is pre-alpha and unaudited: these
 // tools are for learning/interop, not production secrets.
 //
-// Entropy: handlers cannot carry the Random service either, so main()
-// draws a 32-byte seed from std.sys.Random at startup and passes it as
-// data through Context's in-memory db slot. Each request inserts a row
-// to get a unique id, then derives salt/nonce bytes as
-// BLAKE3(seed || id || purpose || block). Unique per request, secret
-// while the seed is. Entropy fails closed: an OS random error aborts
-// startup, there is no fallback seed, and an absent or malformed seed
-// makes encryption return an error instead of deriving predictable
-// salt/nonce bytes. Salt must be exactly 16 bytes and nonce exactly
-// 12 bytes; any other length is rejected before key derivation.
+// Entropy: handlers cannot carry the Random service, so main() draws
+// single-use salt/nonce pairs from std.sys.Random at startup into a
+// pool shared by every worker (see main.blood). There is no master
+// seed: nothing stored can derive past or future pairs, each pair is
+// claimed atomically exactly once and deleted on claim, and an empty
+// pool makes encryption return an error instead of reusing or
+// deriving predictable salt/nonce bytes. Salt must be exactly 16
+// bytes and nonce exactly 12 bytes (16 for vena1.); any other length
+// is rejected before key derivation.
 
 pub const AAD: str = "vena-tools-v1"
 pub const PBKDF2_ITERATIONS: u64 = 600000
 pub const SALT_BYTES: u64 = 16
 pub const NONCE_BYTES: u64 = 12
 pub const VENA1_NONCE_BYTES: u64 = 16
-pub const SEED_BYTES: u64 = 32
+// One pooled entropy pair: salt[16] || nonce[16], hex-encoded (64
+// characters) while it waits in the pool. The standard format uses
+// the first 12 nonce bytes; vena1. uses all 16. A pair serves one
+// encryption in one mode, then it is gone.
+pub const ENTROPY_PAIR_BYTES: u64 = 32
 
 pub fn is_valid_salt(salt: Vec<u8>) -> bool { salt.len() == SALT_BYTES }
 
@@ -37,18 +40,94 @@ pub fn is_valid_nonce(nonce: Vec<u8>) -> bool { nonce.len() == NONCE_BYTES }
 
 pub fn is_valid_vena1_nonce(nonce: Vec<u8>) -> bool { nonce.len() == VENA1_NONCE_BYTES }
 
-// A valid startup seed is the hex encoding of SEED_BYTES random bytes:
-// exactly 64 lowercase/uppercase hex characters, nothing else.
-pub fn is_valid_seed_hex(seed: str) -> bool {
-    if seed.len() != SEED_BYTES * 2 { return false }
-    let i: u64 = 0
-    while i < seed.len() {
-        let b: u8 = seed.byte(i)
-        let hex_digit: bool = (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
-        if !hex_digit { return false }
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    .None
+}
+
+// Degenerate-pair guard. A format check cannot prove a pair came
+// from a CSPRNG, but it can refuse the shapes a predictable filler
+// produces: zero-filled or repeated bytes, a repeated block (period
+// 1/2/4/8/16, which includes salt == nonce), a constant-difference
+// arithmetic progression, a nonce that repeats the salt prefix, or
+// fewer than 16 distinct byte values in 32 bytes. A genuine CSPRNG
+// pair trips none of these except with negligible probability.
+priv fn is_degenerate_pair(bytes: Vec<u8>) -> bool {
+    if bytes.len() != ENTROPY_PAIR_BYTES { return true }
+    let distinct: u64 = 0
+    let v: u64 = 0
+    while v < 256 {
+        let i: u64 = 0
+        let seen: bool = false
+        while i < bytes.len() {
+            if bytes[i].to_u64() == v { seen = true }
+            i += 1
+        }
+        if seen { distinct += 1 }
+        v += 1
+    }
+    if distinct < 16 { return true }
+    let periods: Vec<u64> = [1, 2, 4, 8, 16]
+    for period in periods {
+        let i: u64 = 0
+        let repeats: bool = true
+        while i < bytes.len() {
+            if bytes[i] != bytes[i % period] { repeats = false }
+            i += 1
+        }
+        if repeats { return true }
+    }
+    let diff: u64 = (bytes[1].to_u64() + 256 - bytes[0].to_u64()) % 256
+    let i: u64 = 1
+    let progression: bool = true
+    while i < bytes.len() {
+        if (bytes[i].to_u64() + 256 - bytes[i - 1].to_u64()) % 256 != diff { progression = false }
         i += 1
     }
-    true
+    if progression { return true }
+    let j: u64 = 0
+    let nonce_repeats_salt: bool = true
+    while j < NONCE_BYTES {
+        if bytes[SALT_BYTES + j] != bytes[j] { nonce_repeats_salt = false }
+        j += 1
+    }
+    nonce_repeats_salt
+}
+
+// Parse one pooled pair: exactly 64 hex characters decoding to
+// salt[16] || nonce[16], and not degenerate. Anything else is .None
+// so the caller fails closed instead of encrypting with it.
+pub fn entropy_pair_from_hex(pair_hex: str) -> Option<(Vec<u8>, Vec<u8>)> {
+    if pair_hex.len() != ENTROPY_PAIR_BYTES * 2 { return .None }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < pair_hex.len() {
+        let hi: u8 = hex_nibble(pair_hex.byte(i)) ?? return .None
+        let lo: u8 = hex_nibble(pair_hex.byte(i + 1)) ?? return .None
+        bytes.push(hi * 16 + lo)
+        i += 2
+    }
+    if is_degenerate_pair(bytes) { return .None }
+    .Some((bytes.slice(0, SALT_BYTES), bytes.slice(SALT_BYTES, ENTROPY_PAIR_BYTES)))
+}
+
+pub fn is_valid_entropy_pair_hex(pair_hex: str) -> bool {
+    match entropy_pair_from_hex(pair_hex) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// Best-effort zeroing of a local key copy. The runtime may hold other
+// copies; this only shortens the life of the copy we control.
+priv fn wipe_bytes(mut bytes: Vec<u8>) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        bytes[i] = 0
+        i += 1
+    }
 }
 pub fn hmac_sha256(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
     let mac = std.crypto.HmacSha256.new(key)
@@ -94,10 +173,11 @@ pub fn encrypt(password: str, plaintext: str, salt: Vec<u8>, nonce: Vec<u8>) -> 
     if !is_valid_salt(salt) || !is_valid_nonce(nonce) { return .None }
     provide { crypto.Unaudited } {
         let key_bytes: Vec<u8> = pbkdf2_sha256(std.bytes.of_str(password), salt, PBKDF2_ITERATIONS, 32)
-        let k = try { crypto.aes_gcm.Key.from_bytes(key_bytes)? } catch { _ => return .None }
-        let n = try { crypto.aes_gcm.Nonce.from_bytes(nonce)? } catch { _ => { k.wipe(); return .None } }
-        let sealed = try { k.seal(n, std.bytes.of_str(AAD), std.bytes.of_str(plaintext))? } catch { _ => { k.wipe(); return .None } }
+        let k = try { crypto.aes_gcm.Key.from_bytes(key_bytes)? } catch { _ => { wipe_bytes(mut key_bytes); return .None } }
+        let n = try { crypto.aes_gcm.Nonce.from_bytes(nonce)? } catch { _ => { k.wipe(); wipe_bytes(mut key_bytes); return .None } }
+        let sealed = try { k.seal(n, std.bytes.of_str(AAD), std.bytes.of_str(plaintext))? } catch { _ => { k.wipe(); wipe_bytes(mut key_bytes); return .None } }
         k.wipe()
+        wipe_bytes(mut key_bytes)
         let payload: Vec<u8> = []
         for b in salt { payload.push(b) }
         for b in nonce { payload.push(b) }
@@ -114,10 +194,11 @@ pub fn decrypt(password: str, payload_b64: str) -> Option<str> {
     let sealed: Vec<u8> = payload.slice(28, payload.len())
     provide { crypto.Unaudited } {
         let key_bytes: Vec<u8> = pbkdf2_sha256(std.bytes.of_str(password), salt, PBKDF2_ITERATIONS, 32)
-        let k = try { crypto.aes_gcm.Key.from_bytes(key_bytes)? } catch { _ => return .None }
-        let n = try { crypto.aes_gcm.Nonce.from_bytes(nonce)? } catch { _ => { k.wipe(); return .None } }
-        let plain = try { k.open(n, std.bytes.of_str(AAD), sealed)? } catch { _ => { k.wipe(); return .None } }
+        let k = try { crypto.aes_gcm.Key.from_bytes(key_bytes)? } catch { _ => { wipe_bytes(mut key_bytes); return .None } }
+        let n = try { crypto.aes_gcm.Nonce.from_bytes(nonce)? } catch { _ => { k.wipe(); wipe_bytes(mut key_bytes); return .None } }
+        let plain = try { k.open(n, std.bytes.of_str(AAD), sealed)? } catch { _ => { k.wipe(); wipe_bytes(mut key_bytes); return .None } }
         k.wipe()
+        wipe_bytes(mut key_bytes)
         try { .Some(std.bytes.to_str(plain)?) } catch { _ => .None }
     }
 }
@@ -190,6 +271,7 @@ pub fn encrypt_vena1(password: str, plaintext: str, salt: Vec<u8>, nonce: Vec<u8
         i += 1
     }
     let tag: Vec<u8> = vena1_tag(keys.slice(32, 64), salt, nonce, ciphertext)
+    wipe_bytes(mut keys)
     let payload: Vec<u8> = []
     for b in salt { payload.push(b) }
     for b in nonce { payload.push(b) }
@@ -210,8 +292,9 @@ pub fn decrypt_vena1(password: str, payload_text: str) -> Option<str> {
     let tag: Vec<u8> = payload.slice(payload.len() - 32, payload.len())
     let keys: Vec<u8> = pbkdf2_sha256(std.bytes.of_str(password), salt, PBKDF2_ITERATIONS, 64)
     let expected: Vec<u8> = vena1_tag(keys.slice(32, 64), salt, nonce, ciphertext)
-    if !constant_time_eq(expected, tag) { return .None }
+    if !constant_time_eq(expected, tag) { wipe_bytes(mut keys); return .None }
     let stream: Vec<u8> = vena1_keystream(keys.slice(0, 32), nonce, ciphertext.len())
+    wipe_bytes(mut keys)
     let plain: Vec<u8> = []
     let i: u64 = 0
     while i < ciphertext.len() {

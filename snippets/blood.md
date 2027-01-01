@@ -1,4 +1,4 @@
-// Blood 0.0.28 + official crypto package (dep "crypto", source .Blood).
+// Blood 0.0.29 + official crypto package (dep "crypto", source .Blood).
 // Salt must be exactly 16 bytes and nonce exactly 12 bytes, drawn from
 // a CSPRNG; any other length returns .None before key derivation.
 pub fn encrypt(password: str, plaintext: str, salt: Vec<u8>, nonce: Vec<u8>) -> Option<str> {

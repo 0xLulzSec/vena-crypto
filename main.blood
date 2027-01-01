@@ -1,32 +1,55 @@
 namespace vena_crypto
 
-// Standalone web app. The entropy seed is drawn from std.sys.Random
-// in main and passed as data through Context's db slot (stored
-// handlers cannot carry services). Entropy fails closed: there is no
-// fallback seed, and an absent or malformed seed yields .None here
-// and an HTTP 500 from the encrypt endpoint, never predictable
-// salt/nonce bytes.
+// Standalone web app. Stored handlers cannot carry the Random
+// service, so main() pre-mints single-use salt/nonce pairs from
+// std.sys.Random into one in-memory db shared by every worker, and
+// each encrypt request claims exactly one pair. There is no master
+// seed anywhere: no stored value can derive another pair, a claimed
+// pair is deleted before use, and the claim counter is the shared
+// db's atomic, monotonic id allocation, so two workers can never
+// claim the same pair. Entropy fails closed: an OS random error
+// aborts startup, and an exhausted or degenerate pool yields HTTP
+// 500 from the encrypt endpoint, never reused or predictable
+// salt/nonce bytes. The pool is finite by design; restart (or raise
+// ENTROPY_POOL) to mint more.
 
-priv fn seed_of(ctx: vena.Context) -> Option<str> {
-    let seed: str = match ctx.db_find("tools_seed", 1) {
-        .Some(row) => row.text("seed"),
-        .None => "",
+pub const DEFAULT_ENTROPY_POOL: u64 = 8192
+pub const MAX_ENTROPY_POOL: u64 = 1000000
+
+// Mint `count` fresh pairs into `db`. Call once at startup, where
+// the Random service is available, on a fresh db. Returns how many
+// pairs were stored; anything short of `count` means startup must
+// abort rather than serve with a partial pool. Degenerate draws
+// (negligible probability from a CSPRNG) are redrawn, bounded.
+pub fn mint_entropy_pool(db: std.sync.Shared<std.sync.Mutex<vena.MemoryDb>>, count: u64) -> u64 needs { std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let minted: u64 = 0
+    let attempts: u64 = 0
+    while minted < count && attempts < count + 16 {
+        attempts += 1
+        let pair_bytes: Vec<u8> = std.sys.Random.bytes(ENTROPY_PAIR_BYTES)?
+        if pair_bytes.len() != ENTROPY_PAIR_BYTES { return minted }
+        let pair_hex: str = std.enc.hex_str(pair_bytes)
+        if !is_valid_entropy_pair_hex(pair_hex) { continue }
+        let id: i64 = vena.db_insert(db, "tools_entropy_pool", [("pair", .Text(pair_hex))])
+        if id <= 0 { return minted }
+        minted += 1
     }
-    if is_valid_seed_hex(seed) { .Some(seed) } else { .None }
+    minted
 }
 
-priv fn random_bytes(ctx: vena.Context, purpose: str, count: u64) -> Option<Vec<u8>> {
-    if count == 0 || count > 64 { return .None }
-    let seed: str = seed_of(ctx) ?? return .None
-    let id: i64 = ctx.db_insert("tools_entropy", [("purpose", .Text(purpose.clone()))])
-    let out: Vec<u8> = []
-    let block: u64 = 0
-    while out.len() < count {
-        let material: str = "${seed}:${id}:${purpose}:${block}:${ctx.now}"
-        for b in std.hash.blake3(std.bytes.of_str(material)) { out.push(b) }
-        block += 1
-    }
-    .Some(out.slice(0, count))
+// Claim one pair for one encryption. The claim insert allocates the
+// next id atomically under the shared db's mutex; that id selects
+// the pool row, which is deleted before use so it can never serve
+// twice, even if encryption then fails. Any failure -- no db, pool
+// exhausted, row already gone, degenerate pair -- returns .None and
+// the pair (if any) stays burned.
+priv fn claim_entropy_pair(ctx: vena.Context) -> Option<(Vec<u8>, Vec<u8>)> {
+    let claim_id: i64 = ctx.db_insert("tools_entropy_claim", [("claimed", .Int(1))])
+    if claim_id <= 0 { return .None }
+    let _claim_deleted: bool = ctx.db_delete("tools_entropy_claim", claim_id)
+    let row = ctx.db_find("tools_entropy_pool", claim_id) ?? return .None
+    if !ctx.db_delete("tools_entropy_pool", claim_id) { return .None }
+    entropy_pair_from_hex(row.text("pair"))
 }
 
 @derive(std.Json)
@@ -50,7 +73,10 @@ Blood crypto is pre-alpha and unaudited — not for production secrets.
 Text and passwords are sent to this server to compute; do not paste
 real secrets. The <code>vena1.</code> format accepted by the API
 (<code>mode: "vena1"</code>) is a custom, unaudited construction whose
-source is in <code>lib.blood</code>; it only opens with this codebase.</p>
+source is in <code>lib.blood</code>; it only opens with this codebase.
+Each encryption claims one single-use salt/nonce pair from a pool
+minted at startup; when the pool is exhausted, encryption refuses
+instead of reusing a pair.</p>
 <label>Text<textarea id="text" rows="4"></textarea></label>
 <label>Password<input id="password" type="password"></label>
 <button id="enc" type="button">Encrypt</button>
@@ -84,9 +110,9 @@ priv fn encrypt_api(ctx: vena.Context) -> vena.Response {
     if !vena1_mode && input.mode != "standard" && !input.mode.is_empty() {
         return vena.Response.error(422, "mode must be standard or vena1")
     }
-    let salt: Vec<u8> = random_bytes(ctx, "salt", SALT_BYTES) ?? return vena.Response.error(500, "entropy unavailable: refusing to encrypt")
-    let nonce_len: u64 = if vena1_mode { VENA1_NONCE_BYTES } else { NONCE_BYTES }
-    let nonce: Vec<u8> = random_bytes(ctx, "nonce", nonce_len) ?? return vena.Response.error(500, "entropy unavailable: refusing to encrypt")
+    let pair: (Vec<u8>, Vec<u8>) = claim_entropy_pair(ctx) ?? return vena.Response.error(500, "entropy unavailable: refusing to encrypt")
+    let salt: Vec<u8> = pair.0
+    let nonce: Vec<u8> = if vena1_mode { pair.1 } else { pair.1.slice(0, NONCE_BYTES) }
     let result: Option<str> = if vena1_mode {
         encrypt_vena1(input.password, input.text, salt, nonce)
     } else {
@@ -112,13 +138,13 @@ priv fn decrypt_api(ctx: vena.Context) -> vena.Response {
     }
 }
 
-pub fn build_app(seed_hex: str) -> vena.App {
+// Build one worker's app over the shared db. Every worker must
+// receive a share of the same db handle: a fresh db per worker would
+// restart the claim counter and hand the same pool rows to different
+// workers.
+pub fn build_app(move db: std.sync.Shared<std.sync.Mutex<vena.MemoryDb>>) -> vena.App {
     let app = vena.App.new()
     app.after(vena.security_headers)
-    let db = vena.db_open()
-    if is_valid_seed_hex(seed_hex) {
-        let _seed_id: i64 = vena.db_insert(db, "tools_seed", [("seed", .Text(seed_hex.clone()))])
-    }
     app.with_db(move db)
     app.page("/", home)
     app.post("/api/encrypt", encrypt_api)
@@ -126,21 +152,25 @@ pub fn build_app(seed_hex: str) -> vena.App {
     move app
 }
 
-pub layer CryptoApp(move seed_hex: str): vena.AppFactory {
+pub layer CryptoApp(move db: std.sync.Shared<std.sync.Mutex<vena.MemoryDb>>): vena.AppFactory {
     fn build() -> vena.App {
-        build_app(seed_hex)
+        build_app(db.share())
     }
 }
 
 pub fn main() fails { std.sys.IoError, std.os.Errno } {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         // Fail closed: an OS entropy error propagates and aborts
-        // startup. Never substitute an empty or fixed seed.
-        let seed_bytes: Vec<u8> = std.sys.Random.bytes(SEED_BYTES)?
-        assert seed_bytes.len() == SEED_BYTES
-        if seed_bytes.len() == SEED_BYTES {
-            let seed_hex: str = std.enc.hex_str(seed_bytes)
-            provide { CryptoApp(move seed_hex) } {
+        // startup, and a short mint aborts instead of serving.
+        // Never substitute fixed or derived salt/nonce bytes.
+        let pool_text: str = std.sys.Env.var("ENTROPY_POOL") ?? ""
+        let requested: u64 = std.num.parse_u64(pool_text) ?? DEFAULT_ENTROPY_POOL
+        let pool_size: u64 = if requested == 0 { DEFAULT_ENTROPY_POOL } else if requested > MAX_ENTROPY_POOL { MAX_ENTROPY_POOL } else { requested }
+        let db = vena.db_open()
+        let minted: u64 = mint_entropy_pool(db, pool_size)?
+        assert minted == pool_size
+        if minted == pool_size {
+            provide { CryptoApp(move db) } {
                 let port_text: str = std.sys.Env.var("PORT") ?? "3000"
                 let port: u16 = (std.num.parse_u64(port_text) ?? 3000).to_u16()
                 vena_http.serve(vena_http.ServeConfig {

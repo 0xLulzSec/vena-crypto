@@ -36,15 +36,52 @@ test "salt and nonce lengths are validated" {
     assert encrypt("pw", "hello", salt, std.bytes.of_str("1234567890123")) is .None
 }
 
-test "seed hex validation fails closed" {
-    assert is_valid_seed_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-    assert is_valid_seed_hex("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF")
-    assert !is_valid_seed_hex("")
-    assert !is_valid_seed_hex("vena-crypto-unseeded")
-    assert !is_valid_seed_hex("0123456789abcdef")
-    assert !is_valid_seed_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde")
-    assert !is_valid_seed_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0")
-    assert !is_valid_seed_hex("gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg")
+// Pooled entropy pairs: salt[16] || nonce[16] as 64 hex characters.
+// The valid vector is SHA-256("abc") hex, a fixed non-degenerate
+// 32-byte value; it stands in for a CSPRNG draw, it is not one.
+test "entropy pair parses into salt and nonce" {
+    let pair: (Vec<u8>, Vec<u8>) = entropy_pair_from_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") ?? ([], [])
+    assert pair.0.len() == 16
+    assert pair.1.len() == 16
+    assert is_valid_salt(pair.0)
+    assert is_valid_vena1_nonce(pair.1)
+    assert is_valid_nonce(pair.1.slice(0, NONCE_BYTES))
+    assert std.enc.hex_str(pair.0) == "ba7816bf8f01cfea414140de5dae2223"
+    assert std.enc.hex_str(pair.1) == "b00361a396177a9cb410ff61f20015ad"
+    // Uppercase hex parses to the same pair.
+    assert is_valid_entropy_pair_hex("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")
+}
+
+test "entropy pair format fails closed" {
+    assert !is_valid_entropy_pair_hex("")
+    assert !is_valid_entropy_pair_hex("vena-crypto-unseeded")
+    assert !is_valid_entropy_pair_hex("ba7816bf8f01cfea414140de5dae2223")
+    assert !is_valid_entropy_pair_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015a")
+    assert !is_valid_entropy_pair_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015add")
+    assert !is_valid_entropy_pair_hex("gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg")
+    assert entropy_pair_from_hex("") is .None
+}
+
+test "degenerate entropy pairs are rejected" {
+    // Zero-filled, repeated byte, and repeated-block fillers.
+    assert !is_valid_entropy_pair_hex("0000000000000000000000000000000000000000000000000000000000000000")
+    assert !is_valid_entropy_pair_hex("abababababababababababababababababababababababababababababababab")
+    assert !is_valid_entropy_pair_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    // Salt repeated as nonce (period 16).
+    assert !is_valid_entropy_pair_hex("ba7816bf8f01cfea414140de5dae2223ba7816bf8f01cfea414140de5dae2223")
+    // Nonce repeating the salt prefix.
+    assert !is_valid_entropy_pair_hex("ba7816bf8f01cfea414140de5dae2223ba7816bf8f01cfea414140def20015ad")
+    // Constant-difference arithmetic progression 00 01 02 ... 1f.
+    assert !is_valid_entropy_pair_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    // Fewer than 16 distinct byte values.
+    assert !is_valid_entropy_pair_hex("0007030b050d01090e020a060c04080007030b050d01090e020a060c04080007")
+}
+
+test "distinct entropy pairs give distinct salt and nonce" {
+    let a: (Vec<u8>, Vec<u8>) = entropy_pair_from_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") ?? ([], [])
+    let b: (Vec<u8>, Vec<u8>) = entropy_pair_from_hex("6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85") ?? ([], [])
+    assert std.enc.hex_str(a.0) != std.enc.hex_str(b.0)
+    assert std.enc.hex_str(a.1) != std.enc.hex_str(b.1)
 }
 
 test "truncated payload rejected" {
@@ -107,3 +144,52 @@ test "vena1 salt and nonce length validation" {
     assert decrypt("correct horse", "vena1.MDEyMzQ1Njc4OWFiY2RlZjEyMzQ1Njc4OTAxMjM0NTZDBofk1WwihQZjlWX4bwBvuGXog53YFDMWJK1oBi+TgSCkTd3jEj6kzHsm") is .None
 }
 
+
+priv fn close_test_ctx(move ctx: vena.Context) {
+    let vena.Context { db, sessions, queue, db_actor, channels, admin, security, .. } = move ctx
+    let _ = admin
+    match move db { .Some(handle) => std.sync.Shared.release_mutex(move handle), .None => () }
+    match move sessions { .Some(handle) => std.sync.Shared.release_mutex(move handle), .None => () }
+    match move queue { .Some(handle) => std.sync.Shared.release_mutex(move handle), .None => () }
+    match move db_actor { .Some(sink) => std.sync.Sink.release(move sink), .None => () }
+    match move channels { .Some(handle) => std.sync.Shared.release_mutex(move handle), .None => () }
+    match move security { .Some(handle) => std.sync.Shared.release_mutex(move handle), .None => () }
+}
+
+// Pool claim: one pair serves exactly one claim, and two app
+// instances sharing one db (the multi-worker shape) draw distinct
+// pairs instead of restarting the claim counter.
+test "entropy pool pair is single use across shared db" {
+    let db = vena.db_open()
+    let _a: i64 = vena.db_insert(db, "tools_entropy_pool", [("pair", .Text("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))])
+    let _b: i64 = vena.db_insert(db, "tools_entropy_pool", [("pair", .Text("6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"))])
+    let app_a = build_app(db.share())
+    let app_b = build_app(db.share())
+    let ctx_a = vena.Context { request: vena.Request.new(.Post, "/api/encrypt"), db: .Some(db.share()) }
+    let ctx_b = vena.Context { request: vena.Request.new(.Post, "/api/encrypt"), db: .Some(db.share()) }
+    let first: (Vec<u8>, Vec<u8>) = claim_entropy_pair(ctx_a) ?? ([], [])
+    let second: (Vec<u8>, Vec<u8>) = claim_entropy_pair(ctx_b) ?? ([], [])
+    assert first.0.len() == 16 && second.0.len() == 16
+    assert std.enc.hex_str(first.0) != std.enc.hex_str(second.0)
+    assert std.enc.hex_str(first.1) != std.enc.hex_str(second.1)
+    // Pool exhausted: the next claim fails closed, no reuse.
+    let ctx_c = vena.Context { request: vena.Request.new(.Post, "/api/encrypt"), db: .Some(db.share()) }
+    assert claim_entropy_pair(ctx_c) is .None
+    close_test_ctx(move ctx_a)
+    close_test_ctx(move ctx_b)
+    close_test_ctx(move ctx_c)
+    app_a.close()
+    app_b.close()
+    std.sync.Shared.release_mutex(move db)
+}
+
+test "encrypt endpoint fails closed with empty entropy pool" {
+    let db = vena.db_open()
+    let app = build_app(db.share())
+    let req = vena.Request.new(.Post, "/api/encrypt")
+    req.body = "{\"text\":\"hello\",\"password\":\"pw\"}"
+    let resp = app.handle(move req)
+    assert resp.status == 500
+    app.close()
+    std.sync.Shared.release_mutex(move db)
+}
