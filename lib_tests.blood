@@ -146,12 +146,13 @@ test "vena1 salt and nonce length validation" {
 
 
 priv fn close_test_ctx(move ctx: vena.Context) {
-    let vena.Context { db, sessions, queue, db_actor, channels, admin, security, .. } = move ctx
+    let vena.Context { db, sessions, queue, db_actor, db_readers, channels, admin, security, .. } = move ctx
     let _ = admin
     match move db { .Some(handle) => std.sync.Shared.release_mutex(move handle), .None => () }
     match move sessions { .Some(handle) => std.sync.Shared.release_mutex(move handle), .None => () }
     match move queue { .Some(handle) => std.sync.Shared.release_mutex(move handle), .None => () }
     match move db_actor { .Some(sink) => std.sync.Sink.release(move sink), .None => () }
+    match move db_readers { .Some(sink) => std.sync.Sink.release(move sink), .None => () }
     match move channels { .Some(handle) => std.sync.Shared.release_mutex(move handle), .None => () }
     match move security { .Some(handle) => std.sync.Shared.release_mutex(move handle), .None => () }
 }
@@ -192,4 +193,86 @@ test "encrypt endpoint fails closed with empty entropy pool" {
     assert resp.status == 500
     app.close()
     std.sync.Shared.release_mutex(move db)
+}
+
+// Degenerate salt/nonce values fail closed in the encrypt API
+// itself, not only in the pool: an all-zero or patterned value is
+// what a failed CSPRNG draw or zero-filled buffer produces, and
+// sealing with it would make salt/nonce predictable and reusable.
+test "degenerate salt and nonce rejected by encrypt" {
+    let salt: Vec<u8> = std.bytes.of_str("0123456789abcdef")
+    let nonce: Vec<u8> = std.bytes.of_str("123456789012")
+    let zero_salt: Vec<u8> = []
+    let zero_nonce: Vec<u8> = []
+    let zero_vena1_nonce: Vec<u8> = []
+    let i: u64 = 0
+    while i < 16 { zero_salt.push(0); zero_vena1_nonce.push(0); i += 1 }
+    let j: u64 = 0
+    while j < 12 { zero_nonce.push(0); j += 1 }
+    assert !is_valid_salt(zero_salt)
+    assert !is_valid_nonce(zero_nonce)
+    assert !is_valid_vena1_nonce(zero_vena1_nonce)
+    assert encrypt("pw", "hello", zero_salt, nonce) is .None
+    assert encrypt("pw", "hello", salt, zero_nonce) is .None
+    assert encrypt("pw", "hello", zero_salt, zero_nonce) is .None
+    assert encrypt_vena1("pw", "hello", zero_salt, std.bytes.of_str("1234567890123456")) is .None
+    assert encrypt_vena1("pw", "hello", salt, zero_vena1_nonce) is .None
+    // Repeated byte, repeated block, arithmetic progression, and a
+    // nonce copying the salt prefix are likewise refused.
+    assert encrypt("pw", "hello", std.bytes.of_str("aaaaaaaaaaaaaaaa"), nonce) is .None
+    assert encrypt("pw", "hello", salt, std.bytes.of_str("abababababab")) is .None
+    assert encrypt("pw", "hello", std.bytes.of_str("0123456789:;<=>?"), nonce) is .None
+    assert encrypt("pw", "hello", salt, std.bytes.of_str("0123456789ab")) is .None
+    assert encrypt_vena1("pw", "hello", salt, salt) is .None
+}
+
+// Refill: an exhausted pool is topped back up with fresh CSPRNG
+// pairs, claims after refill still serve each pair exactly once,
+// and a claim burned while the pool was empty does not strand the
+// refilled rows. Refill is a no-op while the pool is not low and
+// for a zero target.
+test "entropy pool refill restores single use claims" {
+    provide { std.sys.Host } {
+        let db = vena.db_open()
+        let app = build_app(db.share())
+        // Zero target mints nothing; empty pool claims fail closed.
+        let zero_minted: u64 = try { refill_entropy_pool(db, 0)? } catch { _ => 999 }
+        assert zero_minted == 0
+        let ctx_empty = vena.Context { request: vena.Request.new(.Post, "/api/encrypt"), db: .Some(db.share()) }
+        assert claim_entropy_pair(ctx_empty) is .None
+        close_test_ctx(move ctx_empty)
+        // Refill from empty to the target.
+        let minted: u64 = try { refill_entropy_pool(db, 4)? } catch { _ => 0 }
+        assert minted == 4
+        assert vena.db_all(db, "tools_entropy_pool").len() == 4
+        // Not low: a second refill mints nothing.
+        let again: u64 = try { refill_entropy_pool(db, 4)? } catch { _ => 999 }
+        assert again == 0
+        // Claim every pair: all distinct, then exhausted.
+        let seen: Vec<str> = []
+        let claimed: u64 = 0
+        while claimed < 4 {
+            let ctx = vena.Context { request: vena.Request.new(.Post, "/api/encrypt"), db: .Some(db.share()) }
+            let pair: (Vec<u8>, Vec<u8>) = claim_entropy_pair(ctx) ?? ([], [])
+            assert pair.0.len() == 16 && pair.1.len() == 16
+            for prior in seen { assert prior != std.enc.hex_str(pair.0) }
+            seen.push(std.enc.hex_str(pair.0))
+            close_test_ctx(move ctx)
+            claimed += 1
+        }
+        let ctx_dry = vena.Context { request: vena.Request.new(.Post, "/api/encrypt"), db: .Some(db.share()) }
+        assert claim_entropy_pair(ctx_dry) is .None
+        close_test_ctx(move ctx_dry)
+        // Refill after exhaustion (and after burned claims): fresh
+        // pairs, distinct from every pair served before, claimable.
+        let reminted: u64 = try { refill_entropy_pool(db, 4)? } catch { _ => 0 }
+        assert reminted == 4
+        let ctx_new = vena.Context { request: vena.Request.new(.Post, "/api/encrypt"), db: .Some(db.share()) }
+        let fresh: (Vec<u8>, Vec<u8>) = claim_entropy_pair(ctx_new) ?? ([], [])
+        assert fresh.0.len() == 16 && fresh.1.len() == 16
+        for prior in seen { assert prior != std.enc.hex_str(fresh.0) }
+        close_test_ctx(move ctx_new)
+        app.close()
+        std.sync.Shared.release_mutex(move db)
+    }
 }

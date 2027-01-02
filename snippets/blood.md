@@ -1,8 +1,10 @@
-// Blood 0.0.29 + official crypto package (dep "crypto", source .Blood).
+// Blood 0.0.30 + official crypto package (dep "crypto", source .Blood).
 // Salt must be exactly 16 bytes and nonce exactly 12 bytes, drawn from
-// a CSPRNG; any other length returns .None before key derivation.
+// a CSPRNG; any other length, or a degenerate value (all-zero,
+// repeated, or patterned bytes -- see is_valid_salt / is_valid_nonce
+// in lib.blood), returns .None before key derivation.
 pub fn encrypt(password: str, plaintext: str, salt: Vec<u8>, nonce: Vec<u8>) -> Option<str> {
-    if salt.len() != 16 || nonce.len() != 12 { return .None }
+    if !is_valid_salt(salt) || !is_valid_nonce(nonce) { return .None }
     provide { crypto.Unaudited } {
         let key_bytes: Vec<u8> = pbkdf2_sha256(
             std.bytes.of_str(password), salt, 600000, 32)

@@ -4,30 +4,30 @@ Lock {
       name: "crypto"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.29"
-      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      ref: "refs/tags/v0.0.30"
+      commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
       hash: "blake3:bb934588460e3c31e33b46d53c679eb2a00e62da28ca910b33445e5480ef4abb"
       path: "pkg/crypto"
     }
     LockedDep {
       name: "vena"
       url: "https://github.com/0xLulzSec/vena.git"
-      version: "0.2.1"
-      commit: "03704c8da38b223bce3252af735594554db4f32a"
-      hash: "blake3:aec23e6a2d8a4a2c49f3b08b5b25f7ad8c6eee5e85d3ab49545676380f66cf20"
+      version: "0.4.1"
+      commit: "078c2529b66d4ca5cf197fd5c4087e4c80271117"
+      hash: "blake3:2bbf0d661c781c71032850f84f2895f22c873543bce60c563fa4e4dc2a764357"
       path: "vena"
-      caps: [.Clock, .Fs, .Net]
+      caps: [.Clock, .Fs, .Net, .Random]
       allow_ffi: true
     }
     LockedDep {
       name: "vena_http"
       url: "https://github.com/0xLulzSec/vena.git"
-      version: "0.1.0"
-      commit: "03704c8da38b223bce3252af735594554db4f32a"
-      hash: "blake3:f8e1b50587f79bd5f8fa5a1e87195ba5fd572ff5ff30a4dde42adbb7bc21cc51"
+      version: "0.4.1"
+      commit: "078c2529b66d4ca5cf197fd5c4087e4c80271117"
+      hash: "blake3:4de18fee01687cce7a3347c6997b7c883db794485f0f68b338cc8850dfb874c1"
       path: "vena-http"
       deps: ["vena"]
-      caps: [.Clock, .Env, .Fs, .Net, .Scheduler, .Stdio]
+      caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
       allow_ffi: true
     }
   ]

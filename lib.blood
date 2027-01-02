@@ -15,13 +15,15 @@ namespace vena_crypto
 //
 // Entropy: handlers cannot carry the Random service, so main() draws
 // single-use salt/nonce pairs from std.sys.Random at startup into a
-// pool shared by every worker (see main.blood). There is no master
-// seed: nothing stored can derive past or future pairs, each pair is
-// claimed atomically exactly once and deleted on claim, and an empty
-// pool makes encryption return an error instead of reusing or
-// deriving predictable salt/nonce bytes. Salt must be exactly 16
-// bytes and nonce exactly 12 bytes (16 for vena1.); any other length
-// is rejected before key derivation.
+// pool shared by every worker (see main.blood), refilled with fresh
+// CSPRNG pairs when it runs low. There is no master seed: nothing
+// stored can derive past or future pairs, each pair is claimed
+// exactly once and deleted on claim, and an empty pool makes
+// encryption return an error instead of reusing or deriving
+// predictable salt/nonce bytes. Salt must be exactly 16 bytes and
+// nonce exactly 12 bytes (16 for vena1.); any other length, and any
+// degenerate value (all-zero, repeated, or patterned bytes, or a
+// nonce copying the salt), is rejected before key derivation.
 
 pub const AAD: str = "vena-tools-v1"
 pub const PBKDF2_ITERATIONS: u64 = 600000
@@ -34,11 +36,75 @@ pub const VENA1_NONCE_BYTES: u64 = 16
 // encryption in one mode, then it is gone.
 pub const ENTROPY_PAIR_BYTES: u64 = 32
 
-pub fn is_valid_salt(salt: Vec<u8>) -> bool { salt.len() == SALT_BYTES }
+// Degenerate-value guard for one salt or nonce. A shape check
+// cannot prove a value came from a CSPRNG, but it refuses the
+// shapes a zero-filled buffer or predictable filler produces:
+// all-zero or any repeated byte, a repeated block (period 1/2/4/8),
+// a constant-difference arithmetic progression, or fewer distinct
+// byte values than half the length. A genuine CSPRNG draw trips
+// none of these except with negligible probability, so encryption
+// fails closed on them instead of sealing with predictable bytes.
+priv fn is_degenerate_bytes(bytes: Vec<u8>) -> bool {
+    if bytes.len() < 2 { return true }
+    let distinct: u64 = 0
+    let v: u64 = 0
+    while v < 256 {
+        let i: u64 = 0
+        let seen: bool = false
+        while i < bytes.len() {
+            if bytes[i].to_u64() == v { seen = true }
+            i += 1
+        }
+        if seen { distinct += 1 }
+        v += 1
+    }
+    if distinct * 2 < bytes.len() { return true }
+    let periods: Vec<u64> = [1, 2, 4, 8]
+    for period in periods {
+        if period * 2 <= bytes.len() {
+            let i: u64 = 0
+            let repeats: bool = true
+            while i < bytes.len() {
+                if bytes[i] != bytes[i % period] { repeats = false }
+                i += 1
+            }
+            if repeats { return true }
+        }
+    }
+    let diff: u64 = (bytes[1].to_u64() + 256 - bytes[0].to_u64()) % 256
+    let i: u64 = 1
+    let progression: bool = true
+    while i < bytes.len() {
+        if (bytes[i].to_u64() + 256 - bytes[i - 1].to_u64()) % 256 != diff { progression = false }
+        i += 1
+    }
+    progression
+}
 
-pub fn is_valid_nonce(nonce: Vec<u8>) -> bool { nonce.len() == NONCE_BYTES }
+// A nonce that copies the salt (or its prefix) is derived, not
+// drawn: two independent CSPRNG values match this way only with
+// negligible probability.
+priv fn nonce_copies_salt(salt: Vec<u8>, nonce: Vec<u8>) -> bool {
+    if nonce.len() > salt.len() { return false }
+    let i: u64 = 0
+    while i < nonce.len() {
+        if nonce[i] != salt[i] { return false }
+        i += 1
+    }
+    true
+}
 
-pub fn is_valid_vena1_nonce(nonce: Vec<u8>) -> bool { nonce.len() == VENA1_NONCE_BYTES }
+pub fn is_valid_salt(salt: Vec<u8>) -> bool {
+    salt.len() == SALT_BYTES && !is_degenerate_bytes(salt)
+}
+
+pub fn is_valid_nonce(nonce: Vec<u8>) -> bool {
+    nonce.len() == NONCE_BYTES && !is_degenerate_bytes(nonce)
+}
+
+pub fn is_valid_vena1_nonce(nonce: Vec<u8>) -> bool {
+    nonce.len() == VENA1_NONCE_BYTES && !is_degenerate_bytes(nonce)
+}
 
 priv fn hex_nibble(b: u8) -> Option<u8> {
     if b >= 48 && b <= 57 { return .Some(b - 48) }
@@ -170,7 +236,7 @@ pub fn pbkdf2_sha256(password: Vec<u8>, salt: Vec<u8>, iterations: u64, out_len:
 
 
 pub fn encrypt(password: str, plaintext: str, salt: Vec<u8>, nonce: Vec<u8>) -> Option<str> {
-    if !is_valid_salt(salt) || !is_valid_nonce(nonce) { return .None }
+    if !is_valid_salt(salt) || !is_valid_nonce(nonce) || nonce_copies_salt(salt, nonce) { return .None }
     provide { crypto.Unaudited } {
         let key_bytes: Vec<u8> = pbkdf2_sha256(std.bytes.of_str(password), salt, PBKDF2_ITERATIONS, 32)
         let k = try { crypto.aes_gcm.Key.from_bytes(key_bytes)? } catch { _ => { wipe_bytes(mut key_bytes); return .None } }
@@ -258,9 +324,11 @@ priv fn constant_time_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
 }
 
 // salt must be exactly SALT_BYTES and nonce exactly VENA1_NONCE_BYTES,
-// both fresh random per message; any other length returns .None.
+// both fresh random per message; any other length, a degenerate
+// (all-zero / repeated / patterned) value, or a nonce copying the
+// salt returns .None before key derivation.
 pub fn encrypt_vena1(password: str, plaintext: str, salt: Vec<u8>, nonce: Vec<u8>) -> Option<str> {
-    if !is_valid_salt(salt) || !is_valid_vena1_nonce(nonce) { return .None }
+    if !is_valid_salt(salt) || !is_valid_vena1_nonce(nonce) || nonce_copies_salt(salt, nonce) { return .None }
     let keys: Vec<u8> = pbkdf2_sha256(std.bytes.of_str(password), salt, PBKDF2_ITERATIONS, 64)
     let plain: Vec<u8> = std.bytes.of_str(plaintext)
     let stream: Vec<u8> = vena1_keystream(keys.slice(0, 32), nonce, plain.len())

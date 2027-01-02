@@ -53,16 +53,24 @@ bytes, and there is no master seed.
   (`salt[16] || nonce[16]`) from the operating system CSPRNG at
   startup into one in-memory pool shared by every worker. If that
   draw fails, startup aborts; no fixed or derived bytes are
-  substituted.
-- Each encrypt request atomically claims exactly one pair and
-  deletes it before use, so two workers cannot claim the same pair
-  and a pair never serves twice, even if encryption then fails.
-  Nothing stored can derive another pair: a leaked pool row exposes
-  only that one future salt/nonce, values that are public in the
+  substituted. A background refiller task then tops the pool back
+  up with fresh CSPRNG pairs whenever it runs low (below a quarter
+  of its target size), so draining the pool cannot permanently
+  disable encryption. A refill error mints nothing further and is
+  retried on the next pass; while the pool is empty, encryption
+  keeps failing closed.
+- Each encrypt request claims exactly one pair and deletes it
+  before use; the delete under the shared pool lock is the atomic
+  claim, so two workers cannot claim the same pair and a pair
+  never serves twice, even if encryption then fails. Nothing
+  stored can derive another pair: a leaked pool row exposes only
+  that one future salt/nonce, values that are public in the
   payload anyway.
-- The pool is finite (default 8,192 pairs, `ENTROPY_POOL` to change,
-  capped at 1,000,000). When it is exhausted the encrypt endpoint
-  returns HTTP 500 instead of reusing a pair; restart to mint more.
+- The pool target size is 8,192 pairs by default (`ENTROPY_POOL`
+  to change, capped at 1,000,000) and the refiller keeps it near
+  that size. If the pool is ever empty when a request arrives --
+  for example while the entropy source is failing -- the encrypt
+  endpoint returns HTTP 500 instead of reusing a pair.
 - A pooled pair is accepted only as exactly 64 hex characters and
   is rejected if degenerate: zero-filled or repeated bytes, a
   repeated block, salt repeated as nonce, a nonce repeating the
@@ -70,9 +78,13 @@ bytes, and there is no master seed.
   distinct byte values. A rejected pair stays burned.
 - `encrypt` rejects any salt that is not 16 bytes and any nonce
   that is not 12 bytes, before key derivation; `encrypt_vena1`
-  likewise requires a 16-byte salt and a 16-byte nonce. Library
-  callers supply salt and nonce themselves and must draw them fresh
-  from a CSPRNG for every message.
+  likewise requires a 16-byte salt and a 16-byte nonce. Both also
+  reject degenerate values -- all-zero, repeated-byte or
+  repeated-block, constant-difference progressions, too few
+  distinct byte values, and a nonce copying the salt -- the
+  shapes a failed CSPRNG draw or zero-filled buffer produces.
+  Library callers supply salt and nonce themselves and must draw
+  them fresh from a CSPRNG for every message.
 - Snippets check their CSPRNG and cipher calls and stop on error
   rather than encrypting with zero-filled buffers.
 
@@ -116,7 +128,8 @@ pub fn demo() -> Option<str> {
 API (`lib.blood`, namespace `vena_crypto`):
 
 - `encrypt(password, plaintext, salt, nonce) -> Option<str>` —
-  `.None` unless salt is 16 bytes and nonce is 12 bytes
+  `.None` unless salt is 16 bytes, nonce is 12 bytes, and neither
+  is degenerate (see "Entropy: fail closed" above)
 - `decrypt(password, payload_b64) -> Option<str>` — `.None` on wrong
   password or corrupted ciphertext
 - `encrypt_vena1(password, plaintext, salt, nonce) -> Option<str>` and
@@ -126,7 +139,8 @@ API (`lib.blood`, namespace `vena_crypto`):
   `is_valid_entropy_pair_hex(pair_hex)` — pooled-pair parsing with
   the degenerate-pattern rejection above
 - `is_valid_salt(salt)`, `is_valid_nonce(nonce)`,
-  `is_valid_vena1_nonce(nonce)` — length checks used above
+  `is_valid_vena1_nonce(nonce)` — length and degenerate-value
+  checks used above
 - `pbkdf2_sha256(password, salt, iterations, out_len) -> Vec<u8>`
 - `hmac_sha256(key, data) -> Vec<u8>`
 - `hash_blake3_hex(text)`, `hash_sha256_hex(text)`,
@@ -152,31 +166,33 @@ PORT=3000 ./vena-crypto
 # POST /api/decrypt {"ciphertext":"...","password":"pw"}  (vena1. auto-detected)
 ```
 
-At the pinned dependency revision in `package.blood`, the web
-binary build is refused by the compiler's capability check on the
-HTTP dependency's manifest; the library and its tests build and
-pass today. The commands above are the intended build once that
-manifest grants the scheduler capability the server needs.
+At the pinned dependency revision in `package.blood` (Vena
+v0.4.1) on Blood 0.0.30, `blood check` passes: the HTTP
+dependency grants `.Scheduler` / `.Random` and `IoError`
+propagates from the queue persistence path.
 
 Each request claims one pre-minted salt/nonce pair from the shared
-pool. See "Entropy: fail closed" above for pool sizing and what
-happens when it runs out. Computation is
+pool, and a background task refills the pool as it runs low. See
+"Entropy: fail closed" above for pool sizing and what happens
+while it is empty. Computation is
 server-side: text and passwords are sent to this server, so do not
 paste real secrets into it.
 
 ## Tests
 
-Requires Blood 0.0.29 (the `crypto` dependency in `package.lock`
-is pinned to `refs/tags/v0.0.29`).
+Requires Blood 0.0.30 (the `crypto` dependency in `package.lock`
+is pinned to `refs/tags/v0.0.30`).
 
 ```sh
 blood test .
 ```
 
 Round-trip encrypt/decrypt, wrong-password rejection, salt/nonce
-length validation, entropy-pair parsing and degenerate-pattern
+length and degenerate-value validation (including all-zero salt
+and nonce), entropy-pair parsing and degenerate-pattern
 rejection, single-use pool claims across two app instances sharing
-one db, empty-pool HTTP 500, truncated-payload rejection, a fixed
+one db, pool refill after exhaustion restoring single-use claims,
+empty-pool HTTP 500, truncated-payload rejection, a fixed
 `vena1.` known-answer vector (encrypt and decrypt), and known hash
 vectors (SHA-256, HMAC-SHA256, and BLAKE3 of `"abc"`). The slow
 tests run full 600,000-iteration derivations; on a slow machine
